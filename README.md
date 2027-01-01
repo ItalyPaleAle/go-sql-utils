@@ -1,6 +1,6 @@
 # go-sql-utils
 
-A collection of Go utilities for working with SQL databases, providing utilities for migrations, transactions, and scheduled cleanup operations.
+A collection of Go utilities for working with SQL databases, providing utilities for SQLite connections, migrations, transactions, scheduled cleanup operations, and instrumentation.
 
 ```bash
 go get github.com/italypaleale/go-sql-utils
@@ -13,7 +13,7 @@ go get github.com/italypaleale/go-sql-utils
 - **[sqlite](#sqlite)**: Helpers to open and configure SQLite connections safely using the `modernc.org/sqlite` driver
 - **[transactions](#transactions)**: Transaction helpers with automatic rollback
 - **[instrument](#instrument)**: OpenTelemetry tracing and optional query logging for SQL statements
-- **sqladapter** (utility): Unified database interface for `database/sql` and `pgx` drivers
+- **adapter** (utility): Unified database interface for `database/sql` (`adapter/sql`) and `pgx` (`adapter/postgres`) drivers
 
 ---
 
@@ -77,8 +77,23 @@ m := &sqlitemigrations.Migrations{
     MetadataKey:       "version",
 }
 
+migrationFns := []migrations.MigrationFn{
+    // Migration 1: Create users table
+    func(ctx context.Context) error {
+        _, err := m.GetConn().ExecContext(ctx, `
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE
+            )
+        `)
+        return err
+    },
+}
+
 err := m.Perform(ctx, migrationFns, logger)
 ```
+
+All pending migrations run in a single exclusive transaction, so they must use the connection returned by `m.GetConn()`. Queries executed on `db` run outside of that transaction: writes fail because the database is locked, and with in-memory databases all queries block.
 
 ### Migration Workflow
 
@@ -86,7 +101,7 @@ err := m.Perform(ctx, migrationFns, logger)
 2. Queries the current migration level from the database
 3. Executes only pending migrations in order (if at level 2, starts from migration 3)
 4. Updates the migration level after each successful migration
-5. If a migration fails, the level remains at the last successful migration
+5. If a migration fails, on PostgreSQL the level remains at the last successful migration. On SQLite, all migrations performed in the same run are rolled back
 6. On PostgreSQL, if the lock that prevents concurrent migrations is lost (for example, because its connection dropped), the process stops with an error before the next step
 
 ---
@@ -167,7 +182,7 @@ err := gc.CleanupExpired()
 
 ## sqlite
 
-The sqlite package provides a small wrapper around the [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) driver to open SQLite databases with sensible defaults..
+The sqlite package provides a small wrapper around the [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) driver to open SQLite databases with sensible defaults.
 
 ### Connecting
 
@@ -196,11 +211,11 @@ The connection string can be a filesystem path such as `./data.db`, a `file:` UR
 - Adds recommended SQLite parameters such as `_txlock=immediate`, a 2.5s busy timeout, `foreign_keys(1)`, and an appropriate journal mode
 - Limits in-memory databases to one open connection so all operations share the same database state
 - Tries to ensure SQLite has a writable temp directory, which is useful in containers with read-only root filesystems
-- Logs a warning when the database appears to be stored on a networked filesystem
+- Logs a warning when the database appears to be stored on a networked filesystem (Linux only)
 
 ### Limiting the connection pool size
 
-The connection string supports a custom `_maxconn` query parameter (not a native SQLite option) that sets the maximum number of open connections in the pool, e.g. `data.db?_maxconn=10`. A value that's zero or negative means the driver's default is used.  
+The connection string supports a custom `_maxconn` query parameter (not a native SQLite option) that sets the maximum number of open connections in the pool, e.g. `data.db?_maxconn=10`. A value that's zero or negative means the default (no limit) is used.  
 This parameter is ignored for in-memory databases, which are always limited to 1 open connection.
 
 ---
@@ -226,6 +241,8 @@ result, err := sqltransactions.ExecuteInTransaction(ctx, logger, db,
     })
 ```
 
+`ExecuteInReadOnlyTransaction` accepts the same arguments and begins a read-only transaction. With SQLite, it doesn't block writers, but the driver doesn't prevent the function from writing to the database.
+
 ### With pgx
 
 The pgx package accepts an additional "timeout" parameter that is used to control the timeout for starting, committing and/or rolling back a transaction.
@@ -247,11 +264,15 @@ user, err := postgrestransactions.ExecuteInTransaction(ctx, logger, pool, 30*tim
     })
 ```
 
+### With an adapter
+
+The `transactions/adapter` package offers the same helper for connections adapted with `adapter/sql` or `adapter/postgres`. It accepts a "timeout" parameter too, which for `database/sql` applies to the entire transaction.
+
 ### Features
 
 - **Generic return type**: Return any type from your transaction function
 - **Automatic rollback**: If your function returns an error, the transaction is rolled back
-- **Timeout support** (pgx): The timeout parameter controls query execution time
+- **Timeout support** (pgx): The timeout parameter applies to starting, committing, and rolling back the transaction, and not to the queries in it
 - **Error logging**: Rollback errors are logged but don't override the original error
 
 ---
@@ -262,7 +283,7 @@ The instrument packages provide [OpenTelemetry](https://opentelemetry.io) tracin
 
 Spans are always emitted and are no-ops until the application configures an OpenTelemetry provider. Exact SQL text is attached to spans, while SQL text in logs is normalized to one line with consecutive whitespace condensed. Debug logs include SQL text when `QueryLog` is enabled and the configured logger accepts Debug records. Every SQL log also includes the source file and line of the query call as `code.file.path` and `code.line.number`.
 
-Query parameters are excluded by default because they may contain sensitive values. Error messages can quote those values, so errors from queries, batches, and `COPY` are recorded with their type and code only, for example `*pgconn.PgError (SQLSTATE 23505)`. The error returned to the application is not changed. Set `IncludeParameters` to include them as `db.query.parameter.<name-or-position>` attributes in traces and in SQL logs that already include query text, and to record the full text of errors. Slow-query Warn logs omit both SQL text and parameters unless Debug query logging is active.
+Query parameters are excluded by default because they may contain sensitive values. Error messages can quote those values, so errors from queries, batches, and `COPY` are recorded with their type and code only, for example `*pgconn.PgError (SQLSTATE 23505)`. The error returned to the application is not changed. Set `IncludeParameters` to include parameters as `db.query.parameter.<name-or-position>` attributes in traces and in SQL logs that already include query text, and to record the full text of errors. Slow-query Warn logs omit both SQL text and parameters unless Debug query logging is active.
 
 ### SQLite (`instrument/sqlite`)
 
@@ -276,7 +297,6 @@ import (
 )
 
 connector, err := sqliteutils.NewConnector(sqliteutils.ConnectOpts{
-    // Ideally, use the connection string builder from "github.com/italypaleale/go-sql-utils/sqlite"
     ConnString: "data.db",
     Logger:     logger,
 })
@@ -301,10 +321,7 @@ defer db.Close()
 To attach a tracer to a `pgx` connection pool, covering queries, batches, `COPY`, prepares, connects, and pool acquisitions:
 
 ```go
-import (
-    "github.com/italypaleale/go-sql-utils/instrument"
-    postgresinstrument "github.com/italypaleale/go-sql-utils/instrument/postgres"
-)
+import postgresinstrument "github.com/italypaleale/go-sql-utils/instrument/postgres"
 
 cfg, err := pgxpool.ParseConfig(connString)
 if err != nil {
