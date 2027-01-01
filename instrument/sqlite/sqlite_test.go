@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -240,6 +241,52 @@ func TestStatementErrorIsRecordedOnSpan(t *testing.T) {
 	span := spansByName(t, sr)["sqlite.exec"]
 	require.NotNil(t, span, "expected a sqlite.exec span")
 	assert.Equal(t, codes.Error, span.Status().Code)
+}
+
+func TestQueryErrorsDoNotContainParameters(t *testing.T) {
+	sr := setupSpanRecorder(t)
+	handler := newCaptureHandler()
+	db := openTestDB(t, &instrument.Options{Log: slog.New(handler), QueryLog: true})
+
+	_, err := db.ExecContext(t.Context(), "CREATE VIRTUAL TABLE docs USING fts5(body)")
+	require.NoError(t, err)
+
+	// Errors about invalid full-text search expressions quote the expression, which is a query parameter
+	const query = "SELECT body FROM docs WHERE docs MATCH ?"
+	var body string
+	err = db.QueryRowContext(t.Context(), query, "secretvalue:x").Scan(&body)
+	require.ErrorContains(t, err, "secretvalue", "the application must receive the full error")
+
+	stmt, err := db.PrepareContext(t.Context(), query)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stmt.Close() })
+	err = stmt.QueryRowContext(t.Context(), "secretvalue:x").Scan(&body)
+	require.ErrorContains(t, err, "secretvalue", "the application must receive the full error")
+
+	_, err = db.ExecContext(t.Context(), "DELETE FROM docs WHERE docs MATCH ?", "secretvalue:x")
+	require.ErrorContains(t, err, "secretvalue", "the application must receive the full error")
+
+	// All three failures must be recorded with the error code only
+	failed := 0
+	for _, span := range sr.Ended() {
+		if span.Status().Code != codes.Error {
+			continue
+		}
+		failed++
+		assert.Equal(t, "*sqlite.Error (code 1)", span.Status().Description)
+		for _, event := range span.Events() {
+			assert.NotContains(t, fmt.Sprint(event.Attributes), "secretvalue")
+		}
+	}
+	assert.Equal(t, 3, failed)
+
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	for _, record := range handler.records {
+		for _, value := range attrStrings(record) {
+			assert.NotContains(t, value, "secretvalue")
+		}
+	}
 }
 
 func TestTransactionSpans(t *testing.T) {
@@ -545,7 +592,7 @@ func TestRowsIterationErrorFailsQuerySpanAndLog(t *testing.T) {
 	_, span := instrumentation.StartSpan(t.Context(), "query", "SELECT value")
 
 	var loggedErr error
-	rows := newWrappedRows(failingRows{}, span, func(err error) {
+	rows := newWrappedRows(failingRows{}, span, instrumentation, func(err error) {
 		loggedErr = err
 	})
 

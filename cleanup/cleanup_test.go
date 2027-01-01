@@ -1,11 +1,13 @@
 package cleanup
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,6 +63,13 @@ func setupTestTables(t *testing.T, db *sql.DB) {
 	require.NoError(t, err)
 }
 
+// updateLastCleanupQuery records a cleanup, but only if more than minElapsed (in milliseconds) passed since the last one
+// Keep this in sync with the example in the README
+func updateLastCleanupQuery(minElapsed any) (string, []any) {
+	now := time.Now().UnixMilli()
+	return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND ? - CAST(value AS INTEGER) > ?`, []any{now, now, minElapsed}
+}
+
 func TestScheduleGarbageCollector_NilDB(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
@@ -83,12 +92,10 @@ func TestScheduleGarbageCollector_Success(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:          logger,
-		DB:              sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval: 0, // Disable background task for this test
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        0, // Disable background task for this test
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
 			"sessions": func() (string, func() []any) {
 				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
@@ -123,13 +130,11 @@ func TestGarbageCollector_CleanupExpired(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:              logger,
-		DB:                  sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval:     time.Hour, // Set a non-zero interval for the cleanup check
-		CleanupQueryTimeout: 5 * time.Second,
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        time.Hour, // Set a non-zero interval for the cleanup check
+		CleanupQueryTimeout:    5 * time.Second,
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
 			"sessions": func() (string, func() []any) {
 				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
@@ -172,14 +177,11 @@ func TestGarbageCollector_SkipsRecentCleanup(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:              logger,
-		DB:                  sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval:     time.Hour,
-		CleanupQueryTimeout: 5 * time.Second,
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			// This query will not update if last cleanup was too recent
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        time.Hour,
+		CleanupQueryTimeout:    5 * time.Second,
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
 			"sessions": func() (string, func() []any) {
 				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
@@ -204,6 +206,103 @@ func TestGarbageCollector_SkipsRecentCleanup(t *testing.T) {
 	assert.Equal(t, 1, count)
 }
 
+func TestGarbageCollector_RunsAgainAfterInterval(t *testing.T) {
+	db := getTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+
+	setupTestTables(t, db)
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	gc, err := ScheduleGarbageCollector(GCOptions{
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        time.Hour,
+		CleanupQueryTimeout:    5 * time.Second,
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
+		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
+			"sessions": func() (string, func() []any) {
+				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
+					return []any{time.Now().Unix()}
+				}
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = gc.Close() })
+
+	// Adds an expired session, triggers the cleanup, and returns the number of sessions left
+	cleanup := func() (count int) {
+		_, rErr := db.ExecContext(t.Context(), "INSERT INTO sessions (expires_at) VALUES (?)", time.Now().Unix()-3600)
+		require.NoError(t, rErr)
+		rErr = gc.CleanupExpired()
+		require.NoError(t, rErr)
+		rErr = db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM sessions").Scan(&count)
+		require.NoError(t, rErr)
+		return count
+	}
+
+	assert.Equal(t, 0, cleanup(), "first cleanup must run")
+	assert.Equal(t, 1, cleanup(), "cleanup must not run again before the interval")
+
+	// Pretend that the last cleanup happened more than one interval ago
+	_, err = db.ExecContext(t.Context(), "UPDATE metadata SET value = ? WHERE key = 'last_cleanup'", time.Now().Add(-61*time.Minute).UnixMilli())
+	require.NoError(t, err)
+	assert.Equal(t, 0, cleanup(), "cleanup must run again after the interval")
+}
+
+func TestGarbageCollector_FailuresDoNotBlockOtherQueries(t *testing.T) {
+	// Uses a file because interrupting a query may discard the connection, which would delete an in-memory database
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	setupTestTables(t, db)
+
+	_, err = db.ExecContext(t.Context(), "INSERT INTO sessions (expires_at) VALUES (?)", time.Now().Unix()-3600)
+	require.NoError(t, err)
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	noParams := func() []any { return nil }
+	gc, err := ScheduleGarbageCollector(GCOptions{
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        time.Hour,
+		CleanupQueryTimeout:    250 * time.Millisecond,
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
+		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
+			"broken-1": func() (string, func() []any) { return "DELETE FROM missing_1", noParams },
+			"broken-2": func() (string, func() []any) { return "DELETE FROM missing_2", noParams },
+			"slow": func() (string, func() []any) {
+				// This never completes, so it's interrupted by the timeout
+				return "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) DELETE FROM sessions WHERE id = (SELECT COUNT(*) FROM c)", noParams
+			},
+			"sessions": func() (string, func() []any) {
+				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
+					return []any{time.Now().Unix()}
+				}
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = gc.Close() })
+
+	// All failures are reported, regardless of the order in which queries are executed
+	err = gc.CleanupExpired()
+	require.ErrorContains(t, err, "failed to execute query 'broken-1'")
+	require.ErrorContains(t, err, "failed to execute query 'broken-2'")
+	require.ErrorContains(t, err, "failed to execute query 'slow'")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotContains(t, err.Error(), "'sessions'")
+
+	// The query that works was executed
+	var count int
+	err = db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM sessions").Scan(&count)
+	require.NoError(t, err)
+	assert.Equal(t, 0, count)
+}
+
 func TestGarbageCollector_Close(t *testing.T) {
 	db := getTestDB(t)
 	t.Cleanup(func() { _ = db.Close() })
@@ -213,12 +312,10 @@ func TestGarbageCollector_Close(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:          logger,
-		DB:              sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval: time.Hour,
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                     logger,
+		DB:                         sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:            time.Hour,
+		UpdateLastCleanupQuery:     updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{},
 	})
 	require.NoError(t, err)
@@ -241,13 +338,11 @@ func TestGarbageCollector_DefaultTimeout(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:              logger,
-		DB:                  sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval:     0, // Disable background task
-		CleanupQueryTimeout: 0, // Should default to 5 minutes
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                     logger,
+		DB:                         sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:            0, // Disable background task
+		CleanupQueryTimeout:        0, // Should default to 5 minutes
+		UpdateLastCleanupQuery:     updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{},
 	})
 	require.NoError(t, err)
@@ -278,7 +373,7 @@ func TestGarbageCollector_CustomClock(t *testing.T) {
 		Clock:               fakeClock,
 		UpdateLastCleanupQuery: func(arg any) (string, []any) {
 			cleanupCount.Add(1)
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
+			return updateLastCleanupQuery(arg)
 		},
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{},
 	})
@@ -323,13 +418,11 @@ func TestGarbageCollector_MultipleDeleteQueries(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:              logger,
-		DB:                  sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval:     time.Hour,
-		CleanupQueryTimeout: 5 * time.Second,
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                 logger,
+		DB:                     sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:        time.Hour,
+		CleanupQueryTimeout:    5 * time.Second,
+		UpdateLastCleanupQuery: updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{
 			"sessions": func() (string, func() []any) {
 				return "DELETE FROM sessions WHERE expires_at < ?", func() []any {
@@ -370,13 +463,11 @@ func TestScheduleGarbageCollector_DefaultClock(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	gc, err := ScheduleGarbageCollector(GCOptions{
-		Logger:          logger,
-		DB:              sqladapter.AdaptDatabaseSQLConn(db),
-		CleanupInterval: 0, // Disable background task
-		Clock:           nil,
-		UpdateLastCleanupQuery: func(arg any) (string, []any) {
-			return `UPDATE metadata SET value = ? WHERE key = 'last_cleanup' AND CAST(value AS INTEGER) < ?`, []any{time.Now().UnixMilli(), arg}
-		},
+		Logger:                     logger,
+		DB:                         sqladapter.AdaptDatabaseSQLConn(db),
+		CleanupInterval:            0, // Disable background task
+		Clock:                      nil,
+		UpdateLastCleanupQuery:     updateLastCleanupQuery,
 		DeleteExpiredValuesQueries: map[string]DeleteExpiredValuesQueryFn{},
 	})
 	require.NoError(t, err)

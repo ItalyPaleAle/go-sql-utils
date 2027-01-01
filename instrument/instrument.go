@@ -36,6 +36,7 @@ type Options struct {
 
 	// IncludeParameters includes query parameter values in traces and in SQL logs that include statement text
 	// Parameter values may contain sensitive information and are excluded by default
+	// It also enables recording the full text of query errors, which can quote parameter values
 	IncludeParameters bool
 
 	// SlowThreshold emits Warn logs for queries and selected database operations at or above this duration
@@ -167,7 +168,14 @@ func (i *Instrumentation) StartQuerySpan(ctx context.Context, op, statement stri
 	return spanCtx, span
 }
 
+// EndQuerySpan records err, when non-nil, and ends the span of an operation that carries query parameters
+// The text of err is recorded only when IncludeParameters is enabled, because it may contain parameter values
+func (i *Instrumentation) EndQuerySpan(span trace.Span, err error) {
+	EndSpan(span, i.QueryError(err))
+}
+
 // EndSpan records err, when non-nil, and ends span
+// The full text of err is recorded, so operations that carry query parameters must use EndQuerySpan instead
 func EndSpan(span trace.Span, err error) {
 	// Preserve failure details before the span becomes immutable
 	if err != nil {
@@ -179,6 +187,7 @@ func EndSpan(span trace.Span, err error) {
 }
 
 // FailSpan records err on span and marks it failed without ending it
+// The full text of err is recorded, so for operations that carry query parameters err must be obtained from QueryError
 func FailSpan(span trace.Span, err error) {
 	// A nil error leaves the existing span state untouched
 	if err == nil {
@@ -219,7 +228,7 @@ func (i *Instrumentation) EmitQueryLogWithParameters(ctx context.Context, op, st
 	}
 
 	// Attach the call site and include query details only when Debug query logging is active
-	attrs := i.logAttrs(op, dur, err)
+	attrs := i.logAttrs(op, dur, i.QueryError(err))
 	source := querySourceFromContext(ctx)
 	if source.file != "" {
 		attrs = append(attrs,
@@ -239,6 +248,7 @@ func (i *Instrumentation) EmitQueryLogWithParameters(ctx context.Context, op, st
 }
 
 // EmitSlowOperationLog emits a Warn record for a non-statement database operation when it exceeded the configured slow threshold
+// The full text of err is logged, so for operations that carry query parameters err must be obtained from QueryError
 func (i *Instrumentation) EmitSlowOperationLog(ctx context.Context, op string, dur time.Duration, err error) {
 	// Non-statement operations are logged only when they cross the configured threshold
 	if i.log == nil || i.slowThreshold <= 0 || dur < i.slowThreshold {

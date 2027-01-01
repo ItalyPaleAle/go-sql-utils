@@ -388,6 +388,66 @@ func TestMigrate_AlreadyAtLatestVersion(t *testing.T) {
 	assert.Empty(t, executed)
 }
 
+func TestMigrate_VerifyLock(t *testing.T) {
+	errLockLost := errors.New("lock lost")
+
+	// Performs 2 migrations, with the lock being lost at the given check (or never, if 0)
+	perform := func(t *testing.T, lostAt int) (events []string, version string, err error) {
+		t.Helper()
+
+		db := getTestDB(t)
+		t.Cleanup(func() { _ = db.Close() })
+		setupMetadataTable(t, db)
+
+		checks := 0
+		migration := func(ctx context.Context) error {
+			events = append(events, "migration")
+			return nil
+		}
+		err = Migrate(t.Context(), sqladapter.AdaptDatabaseSQLConn(db), MigrationOptions{
+			Migrations:      []MigrationFn{migration, migration},
+			GetVersionQuery: "SELECT value FROM metadata WHERE key = 'version'",
+			UpdateVersionQuery: func(version string) (string, any) {
+				events = append(events, "update")
+				return "REPLACE INTO metadata (key, value) VALUES ('version', ?)", version
+			},
+			VerifyLock: func(ctx context.Context) error {
+				events = append(events, "verify")
+				checks++
+				if checks == lostAt {
+					return errLockLost
+				}
+				return nil
+			},
+		}, slog.New(slog.DiscardHandler))
+
+		rErr := db.QueryRowContext(t.Context(), "SELECT COALESCE(MAX(value), '') FROM metadata WHERE key = 'version'").Scan(&version)
+		require.NoError(t, rErr)
+		return events, version, err
+	}
+
+	t.Run("verified before each step", func(t *testing.T) {
+		events, version, err := perform(t, 0)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"verify", "migration", "verify", "update", "verify", "migration", "verify", "update"}, events)
+		assert.Equal(t, "2", version)
+	})
+
+	t.Run("lost before a migration", func(t *testing.T) {
+		events, version, err := perform(t, 3)
+		require.ErrorIs(t, err, errLockLost)
+		assert.Equal(t, []string{"verify", "migration", "verify", "update", "verify"}, events)
+		assert.Equal(t, "1", version)
+	})
+
+	t.Run("lost during a migration", func(t *testing.T) {
+		events, version, err := perform(t, 2)
+		require.ErrorIs(t, err, errLockLost)
+		assert.Equal(t, []string{"verify", "migration", "verify"}, events)
+		assert.Empty(t, version)
+	})
+}
+
 func TestMigrate_PartialMigrationFailure(t *testing.T) {
 	db := getTestDB(t)
 	t.Cleanup(func() { _ = db.Close() })

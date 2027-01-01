@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -118,6 +119,50 @@ func TestExecuteInTransaction_SQL_Rollback(t *testing.T) {
 	err = db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM test_tx_rollback").Scan(&count)
 	require.NoError(t, err)
 	assert.Equal(t, 0, count)
+}
+
+// fakePgxConn is a connection that always begins the given transaction
+type fakePgxConn struct {
+	postgresadapter.PgxConn
+
+	tx pgx.Tx
+}
+
+func (c fakePgxConn) Begin(context.Context) (pgx.Tx, error) {
+	return c.tx, nil
+}
+
+// rollbackRecorder is a transaction that records the state of the context used to roll back
+type rollbackRecorder struct {
+	pgx.Tx
+
+	rolledBack  bool
+	ctxErr      error
+	hasDeadline bool
+}
+
+func (r *rollbackRecorder) Rollback(ctx context.Context) error {
+	r.rolledBack = true
+	r.ctxErr = ctx.Err()
+	_, r.hasDeadline = ctx.Deadline()
+	return nil
+}
+
+func TestExecuteInTransaction_RollbackWithCanceledContext(t *testing.T) {
+	recorder := &rollbackRecorder{}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := ExecuteInTransaction(ctx, slog.New(slog.DiscardHandler), postgresadapter.AdaptPgxConn(fakePgxConn{tx: recorder}), 30*time.Second, func(ctx context.Context, tx adapter.Querier) (struct{}, error) {
+		cancel()
+		return struct{}{}, ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// With pgx, a rollback that fails because of its context closes the connection
+	require.True(t, recorder.rolledBack)
+	require.NoError(t, recorder.ctxErr)
+	assert.True(t, recorder.hasDeadline)
 }
 
 func TestExecuteInTransaction_SQL_MultipleOperations(t *testing.T) {

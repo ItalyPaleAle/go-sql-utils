@@ -127,7 +127,7 @@ func (c *wrappedConn) ExecContext(ctx context.Context, query string, args []driv
 	start := time.Now()
 
 	res, err := c.base.ExecContext(ctx, query, args)
-	instrument.EndSpan(span, err)
+	c.instrumentation.EndQuerySpan(span, err)
 	c.instrumentation.EmitQueryLogWithParameters(spanCtx, "exec", query, parameters, time.Since(start), err)
 	return res, err
 }
@@ -139,7 +139,7 @@ func (c *wrappedConn) QueryContext(ctx context.Context, query string, args []dri
 
 	rows, err := c.base.QueryContext(ctx, query, args)
 	if err != nil {
-		instrument.EndSpan(span, err)
+		c.instrumentation.EndQuerySpan(span, err)
 		c.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", query, parameters, time.Since(start), err)
 		return nil, err
 	}
@@ -148,12 +148,12 @@ func (c *wrappedConn) QueryContext(ctx context.Context, query string, args []dri
 	if !ok {
 		_ = rows.Close()
 		err = fmt.Errorf("unsupported SQLite driver rows %T", rows)
-		instrument.EndSpan(span, err)
+		c.instrumentation.EndQuerySpan(span, err)
 		c.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", query, parameters, time.Since(start), err)
 		return nil, err
 	}
 
-	return newWrappedRows(base, span, func(rowErr error) {
+	return newWrappedRows(base, span, c.instrumentation, func(rowErr error) {
 		c.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", query, parameters, time.Since(start), rowErr)
 	}), nil
 }
@@ -201,7 +201,7 @@ func (s *wrappedStmt) exec(ctx context.Context, parameters []instrument.QueryPar
 	start := time.Now()
 
 	res, err := exec()
-	instrument.EndSpan(span, err)
+	s.instrumentation.EndQuerySpan(span, err)
 	s.instrumentation.EmitQueryLogWithParameters(spanCtx, "exec", s.statement, parameters, time.Since(start), err)
 	return res, err
 }
@@ -224,7 +224,7 @@ func (s *wrappedStmt) queryRows(ctx context.Context, parameters []instrument.Que
 
 	rows, err := query()
 	if err != nil {
-		instrument.EndSpan(span, err)
+		s.instrumentation.EndQuerySpan(span, err)
 		s.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", s.statement, parameters, time.Since(start), err)
 		return nil, err
 	}
@@ -233,12 +233,12 @@ func (s *wrappedStmt) queryRows(ctx context.Context, parameters []instrument.Que
 	if !ok {
 		_ = rows.Close()
 		err = fmt.Errorf("unsupported SQLite driver rows %T", rows)
-		instrument.EndSpan(span, err)
+		s.instrumentation.EndQuerySpan(span, err)
 		s.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", s.statement, parameters, time.Since(start), err)
 		return nil, err
 	}
 
-	return newWrappedRows(base, span, func(rowErr error) {
+	return newWrappedRows(base, span, s.instrumentation, func(rowErr error) {
 		s.instrumentation.EmitQueryLogWithParameters(spanCtx, "query", s.statement, parameters, time.Since(start), rowErr)
 	}), nil
 }
@@ -266,17 +266,18 @@ func (t *wrappedTx) Rollback() error {
 }
 
 type wrappedRows struct {
-	base     sqliteRows
-	span     trace.Span
-	logQuery func(error)
+	base            sqliteRows
+	span            trace.Span
+	instrumentation *instrument.Instrumentation
+	logQuery        func(error)
 
 	mu           sync.Mutex
 	iterationErr error
 	endOnce      sync.Once
 }
 
-func newWrappedRows(base sqliteRows, span trace.Span, logQuery func(error)) *wrappedRows {
-	return &wrappedRows{base: base, span: span, logQuery: logQuery}
+func newWrappedRows(base sqliteRows, span trace.Span, instrumentation *instrument.Instrumentation, logQuery func(error)) *wrappedRows {
+	return &wrappedRows{base: base, span: span, instrumentation: instrumentation, logQuery: logQuery}
 }
 
 func (r *wrappedRows) Columns() []string {
@@ -287,7 +288,7 @@ func (r *wrappedRows) Close() error {
 	closeErr := r.base.Close()
 	r.endOnce.Do(func() {
 		rErr := errors.Join(r.getIterationErr(), closeErr)
-		instrument.EndSpan(r.span, rErr)
+		r.instrumentation.EndQuerySpan(r.span, rErr)
 		r.logQuery(rErr)
 	})
 

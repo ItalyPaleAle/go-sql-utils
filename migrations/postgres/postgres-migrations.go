@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	postgresadapter "github.com/italypaleale/go-sql-utils/adapter/postgres"
@@ -68,6 +69,13 @@ func (m Migrations) Perform(ctx context.Context, migrationFns []migrations.Migra
 		}
 	}()
 
+	// The transaction that holds the lock is idle while migrations run on other connections, so the server must not end it because of a timeout
+	// If this fails, migrations can still be performed, because the lock is verified before each step
+	err = disableTransactionTimeouts(ctx, tx)
+	if err != nil {
+		logger.WarnContext(ctx, "Failed to disable timeouts for the transaction that holds the migration lock", slog.Any("error", err))
+	}
+
 	// Now, perform a SELECT with FOR UPDATE to lock the row used for locking, and only that row
 	// We use a long timeout here as this query may block
 	logger.DebugContext(ctx, "Acquiring migration lock")
@@ -88,8 +96,29 @@ func (m Migrations) Perform(ctx context.Context, migrationFns []migrations.Migra
 			return fmt.Sprintf(`INSERT INTO %s (key, value) VALUES ('%s', $1) ON CONFLICT (key) DO UPDATE SET value = $1`, m.MetadataTableName, m.MetadataKey),
 				version
 		},
+		VerifyLock: func(ctx context.Context) error {
+			// The lock is held for as long as the transaction is open, so it's enough to check that the transaction can still execute queries
+			verifyCtx, verifyCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer verifyCancel()
+			_, rErr := tx.Exec(verifyCtx, "SELECT 1")
+			return rErr
+		},
 		Migrations: migrationFns,
 	}, logger)
+}
+
+// disableTransactionTimeouts disables the timeouts that make the server end a transaction that is idle or open for a long time
+// The change applies to the current transaction only
+func disableTransactionTimeouts(parentCtx context.Context, tx pgx.Tx) error {
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+	defer cancel()
+
+	// An error would abort the whole transaction, so use a nested one (a savepoint) in case this isn't supported by a Postgres-compatible database
+	return pgx.BeginFunc(ctx, tx, func(nested pgx.Tx) error {
+		// Selecting from pg_settings skips the settings that the server doesn't have, such as transaction_timeout before Postgres 17
+		_, err := nested.Exec(ctx, `SELECT set_config(name, '0', true) FROM pg_settings WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')`)
+		return err
+	})
 }
 
 func (m Migrations) EnsureMetadataTable(ctx context.Context, logger *slog.Logger) (err error) {

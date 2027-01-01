@@ -29,24 +29,24 @@ type DeleteExpiredValuesQueryFn func() (string, func() []any)
 type GCOptions struct {
 	Logger *slog.Logger
 
-	// Query that must atomically update the "last cleanup time" in the metadata table, but only if the garbage collector hasn't run already.
-	// The caller will check the number of affected rows. If zero, it assumes that the GC has ran too recently, and will not proceed to delete expired records.
-	// The query receives one parameter that is the last cleanup interval, in milliseconds.
-	// The function must return both the query and the argument.
+	// Query that must atomically update the "last cleanup time" in the metadata table, but only if the garbage collector hasn't run already
+	// The caller will check the number of affected rows. If zero, it assumes that the GC has ran too recently, and will not proceed to delete expired records
+	// The function receives one argument, which is the minimum time that must have passed since the last cleanup, in milliseconds
+	// The function must return both the query and its arguments
 	UpdateLastCleanupQuery func(arg any) (string, []any)
 
-	// Queries that perform the cleanup of all expired rows.
+	// Queries that perform the cleanup of all expired rows
 	DeleteExpiredValuesQueries map[string]DeleteExpiredValuesQueryFn
 
 	// Interval to perfm the cleanup.
 	CleanupInterval time.Duration
 
-	// Timeout for the cleanup query
+	// Timeout for each cleanup query
 	// Default: 5 minutes
 	CleanupQueryTimeout time.Duration
 
-	// Database connection.
-	// Must be adapted using AdaptDatabaseSQLConn or AdaptPgxConn.
+	// Database connection
+	// Must be adapted using AdaptDatabaseSQLConn or AdaptPgxConn
 	DB adapter.DatabaseConn
 
 	// Optional clock
@@ -126,7 +126,7 @@ func (g *gc) scheduleCleanup() {
 
 // Exposed for testing.
 func (g *gc) CleanupExpired() error {
-	ctx, cancel := context.WithTimeout(context.Background(), g.cleanupQueryTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	g.wg.Go(func() {
@@ -151,25 +151,52 @@ func (g *gc) CleanupExpired() error {
 	}
 
 	// Delete the expired values
+	// A failure must not prevent the other queries from running
+	var errs []error
 	for name, fn := range g.deleteExpiredValuesQueries {
-		query, paramsFn := fn()
-		rowsAffected, err := g.db.Exec(ctx, query, paramsFn()...)
-		if err != nil {
-			return fmt.Errorf("failed to execute query: %w", err)
+		err = g.deleteExpiredValues(ctx, name, fn)
+		if err == nil {
+			continue
 		}
 
-		if rowsAffected > 0 {
-			g.log.Info("Cleaned up expired rows", slog.String("name", name), slog.Int64("removed", rowsAffected))
-		} else {
-			g.log.Debug("No expired rows deleted", slog.String("name", name))
+		errs = append(errs, fmt.Errorf("failed to execute query '%s': %w", name, err))
+
+		// Once the garbage collector is closed, all other queries would fail too
+		if ctx.Err() != nil {
+			break
 		}
 	}
+
+	return errors.Join(errs...)
+}
+
+// deleteExpiredValues executes one of the queries that delete expired rows.
+func (g *gc) deleteExpiredValues(parentCtx context.Context, name string, fn DeleteExpiredValuesQueryFn) error {
+	// The timeout is per query
+	ctx, cancel := context.WithTimeout(parentCtx, g.cleanupQueryTimeout)
+	defer cancel()
+
+	query, paramsFn := fn()
+	rowsAffected, err := g.db.Exec(ctx, query, paramsFn()...)
+	if err != nil {
+		return err
+	}
+
+	if rowsAffected > 0 {
+		g.log.Info("Cleaned up expired rows", slog.String("name", name), slog.Int64("removed", rowsAffected))
+	} else {
+		g.log.Debug("No expired rows deleted", slog.String("name", name))
+	}
+
 	return nil
 }
 
 // updateLastCleanup sets the 'last-cleanup' value only if it's less than cleanupInterval.
 // Returns true if the row was updated, which means that the cleanup can proceed.
-func (g *gc) updateLastCleanup(ctx context.Context) (bool, error) {
+func (g *gc) updateLastCleanup(parentCtx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, g.cleanupQueryTimeout)
+	defer cancel()
+
 	// Query parameter: interval in ms
 	// Subtract 100ms for some buffer
 	query, params := g.updateLastCleanupQuery(g.cleanupInterval.Milliseconds() - 100)

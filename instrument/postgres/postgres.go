@@ -41,6 +41,7 @@ const (
 	logNone logKind = iota
 	logQuery
 	logSlowOperation
+	logSlowValuesOperation
 )
 
 // NewTracer returns a pgx tracer for queries, batches, COPY, prepares, connects, and pool acquisition
@@ -85,12 +86,17 @@ func (t *pgxTracer) endCall(ctx context.Context, op string, err error, logging l
 
 	err = errors.Join(state.firstErr, err)
 	dur := time.Since(state.start)
+
+	// Connection-level operations keep the full error
+	if logging == logQuery || logging == logSlowValuesOperation {
+		err = t.instrumentation.QueryError(err)
+	}
 	instrument.EndSpan(state.span, err)
 
 	switch logging {
 	case logQuery:
 		t.instrumentation.EmitQueryLogWithParameters(ctx, op, state.statement, state.parameters, dur, err)
-	case logSlowOperation:
+	case logSlowOperation, logSlowValuesOperation:
 		t.instrumentation.EmitSlowOperationLog(ctx, op, dur, err)
 	case logNone:
 	}
@@ -153,7 +159,7 @@ func (t *pgxTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 		}
 	}
 
-	t.endCall(ctx, "batch", data.Err, logSlowOperation)
+	t.endCall(ctx, "batch", data.Err, logSlowValuesOperation)
 }
 
 func (t *pgxTracer) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
@@ -177,7 +183,7 @@ func (t *pgxTracer) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data p
 		}
 	}
 
-	t.endCall(ctx, "copy_from", data.Err, logSlowOperation)
+	t.endCall(ctx, "copy_from", data.Err, logSlowValuesOperation)
 }
 
 func (t *pgxTracer) TracePrepareStart(ctx context.Context, conn *pgx.Conn, data pgx.TracePrepareStartData) context.Context {

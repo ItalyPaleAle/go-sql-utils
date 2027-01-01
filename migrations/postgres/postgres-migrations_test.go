@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	postgresadapter "github.com/italypaleale/go-sql-utils/adapter/postgres"
 	"github.com/italypaleale/go-sql-utils/migrations"
 )
 
@@ -443,4 +448,260 @@ func TestMigrations_Perform_ConcurrentSafety(t *testing.T) {
 		Scan(&level)
 	require.NoError(t, err)
 	assert.Equal(t, "1", level)
+}
+
+type fakeRow struct {
+	value string
+	err   error
+}
+
+func (r fakeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+
+	value, ok := dest[0].(*string)
+	if !ok {
+		return fmt.Errorf("unsupported destination %T", dest[0])
+	}
+	*value = r.value
+	return nil
+}
+
+// fakePool is a pool whose metadata table has no migration level
+type fakePool struct {
+	postgresadapter.PGXPoolConn
+
+	lockTx *fakeLockTx
+	execs  []string
+}
+
+func (p *fakePool) Begin(context.Context) (pgx.Tx, error) {
+	return p.lockTx, nil
+}
+
+func (p *fakePool) Exec(_ context.Context, query string, _ ...any) (pgconn.CommandTag, error) {
+	p.execs = append(p.execs, query)
+	return pgconn.CommandTag{}, nil
+}
+
+func (p *fakePool) QueryRow(context.Context, string, ...any) pgx.Row {
+	return fakeRow{err: pgx.ErrNoRows}
+}
+
+// fakeLockTx is the transaction that holds the lock, and records what is executed in it
+type fakeLockTx struct {
+	pgx.Tx
+
+	events []string
+	// Returns the error for a query, if any
+	onExec func(query string) error
+}
+
+func (tx *fakeLockTx) Exec(_ context.Context, query string, _ ...any) (pgconn.CommandTag, error) {
+	tx.events = append(tx.events, query)
+	if tx.onExec == nil {
+		return pgconn.CommandTag{}, nil
+	}
+	return pgconn.CommandTag{}, tx.onExec(query)
+}
+
+func (tx *fakeLockTx) QueryRow(_ context.Context, query string, _ ...any) pgx.Row {
+	tx.events = append(tx.events, query)
+	return fakeRow{value: "lock"}
+}
+
+func (tx *fakeLockTx) Begin(context.Context) (pgx.Tx, error) {
+	tx.events = append(tx.events, "savepoint")
+	return &fakeSavepoint{fakeLockTx: tx}, nil
+}
+
+func (tx *fakeLockTx) Rollback(context.Context) error {
+	tx.events = append(tx.events, "rollback")
+	return nil
+}
+
+type fakeSavepoint struct {
+	*fakeLockTx
+
+	closed bool
+}
+
+func (sp *fakeSavepoint) Commit(context.Context) error {
+	sp.closed = true
+	sp.events = append(sp.events, "release savepoint")
+	return nil
+}
+
+func (sp *fakeSavepoint) Rollback(context.Context) error {
+	if sp.closed {
+		return pgx.ErrTxClosed
+	}
+	sp.closed = true
+	sp.events = append(sp.events, "rollback to savepoint")
+	return nil
+}
+
+func TestMigrations_Perform_DisablesLockTimeouts(t *testing.T) {
+	// Returns the position of the first event that contains the given text
+	indexOf := func(t *testing.T, events []string, text string) int {
+		t.Helper()
+		for i, event := range events {
+			if strings.Contains(event, text) {
+				return i
+			}
+		}
+		require.Failf(t, "event not found", "%q in %v", text, events)
+		return -1
+	}
+
+	perform := func(t *testing.T, tx *fakeLockTx) {
+		t.Helper()
+		ran := false
+		err := Migrations{DB: &fakePool{lockTx: tx}, MetadataTableName: "metadata", MetadataKey: "level"}.
+			Perform(t.Context(), []migrations.MigrationFn{
+				func(ctx context.Context) error {
+					ran = true
+					return nil
+				},
+			}, slog.New(slog.DiscardHandler))
+		require.NoError(t, err)
+		assert.True(t, ran)
+	}
+
+	t.Run("before acquiring the lock", func(t *testing.T) {
+		tx := &fakeLockTx{}
+		perform(t, tx)
+
+		assert.Less(t, indexOf(t, tx.events, "idle_in_transaction_session_timeout"), indexOf(t, tx.events, "FOR UPDATE"))
+		assert.Less(t, indexOf(t, tx.events, "release savepoint"), indexOf(t, tx.events, "FOR UPDATE"))
+		assert.NotContains(t, tx.events, "rollback to savepoint")
+	})
+
+	t.Run("failures do not abort the migration", func(t *testing.T) {
+		tx := &fakeLockTx{
+			onExec: func(query string) error {
+				if strings.Contains(query, "set_config") {
+					return errors.New("not supported")
+				}
+				return nil
+			},
+		}
+		perform(t, tx)
+
+		// Without this, all other queries in the transaction would fail
+		assert.Less(t, indexOf(t, tx.events, "rollback to savepoint"), indexOf(t, tx.events, "FOR UPDATE"))
+	})
+}
+
+func TestMigrations_Perform_StopsWhenLockIsLost(t *testing.T) {
+	errConnClosed := errors.New("conn closed")
+	lockLost := false
+	tx := &fakeLockTx{
+		onExec: func(string) error {
+			if lockLost {
+				return errConnClosed
+			}
+			return nil
+		},
+	}
+	pool := &fakePool{lockTx: tx}
+
+	err := Migrations{DB: pool, MetadataTableName: "metadata", MetadataKey: "level"}.
+		Perform(t.Context(), []migrations.MigrationFn{
+			func(ctx context.Context) error {
+				lockLost = true
+				return nil
+			},
+			func(ctx context.Context) error {
+				t.Error("second migration must not run without the lock")
+				return nil
+			},
+		}, slog.New(slog.DiscardHandler))
+	require.ErrorIs(t, err, errConnClosed)
+	require.ErrorContains(t, err, "migration lock")
+
+	// The migration level must not be updated, as another process could have changed it
+	for _, query := range pool.execs {
+		assert.NotContains(t, query, "DO UPDATE SET value")
+	}
+}
+
+// getTestDBWithParams returns a pool whose connections are created with the given parameters
+func getTestDBWithParams(t *testing.T, params map[string]string) *pgxpool.Pool {
+	t.Helper()
+
+	base := getTestDB(t)
+	cfg := base.Config()
+	base.Close()
+
+	maps.Copy(cfg.ConnConfig.RuntimeParams, params)
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	return pool
+}
+
+func TestMigrations_Perform_LongerThanIdleTimeout(t *testing.T) {
+	pool := getTestDBWithParams(t, map[string]string{"idle_in_transaction_session_timeout": "500ms"})
+
+	const tableName = "test_metadata_idle_timeout"
+	cleanupTestTable(t, pool, tableName)
+
+	err := Migrations{DB: pool, MetadataTableName: tableName, MetadataKey: "migration_level"}.
+		Perform(t.Context(), []migrations.MigrationFn{
+			func(ctx context.Context) error {
+				// Without disabling the timeout, the server closes the connection that holds the lock
+				time.Sleep(1500 * time.Millisecond)
+				return nil
+			},
+		}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+
+	_, err = pool.Exec(t.Context(), "DROP TABLE "+tableName)
+	require.NoError(t, err)
+}
+
+func TestMigrations_Perform_LockConnectionTerminated(t *testing.T) {
+	// The application name is unique to this test, so that connections from other tests are not terminated
+	const appName = "test_migrations_lock_terminated"
+	pool := getTestDBWithParams(t, map[string]string{"application_name": appName})
+
+	const tableName = "test_metadata_lock_terminated"
+	cleanupTestTable(t, pool, tableName)
+
+	err := Migrations{DB: pool, MetadataTableName: tableName, MetadataKey: "migration_level"}.
+		Perform(t.Context(), []migrations.MigrationFn{
+			func(ctx context.Context) error {
+				// While migrations run, only the connection that holds the lock is idle in a transaction
+				var terminated int
+				rErr := pool.
+					QueryRow(ctx, "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle in transaction'", appName).
+					Scan(&terminated)
+				if rErr != nil {
+					return rErr
+				}
+				if terminated != 1 {
+					return fmt.Errorf("expected to terminate 1 connection, but got %d", terminated)
+				}
+				return nil
+			},
+			func(ctx context.Context) error {
+				t.Error("second migration must not run without the lock")
+				return nil
+			},
+		}, slog.New(slog.DiscardHandler))
+	require.ErrorContains(t, err, "failed to verify that the migration lock is still held")
+
+	// The migration level was not updated
+	var count int
+	err = pool.
+		QueryRow(t.Context(), fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE key = $1", tableName), "migration_level").
+		Scan(&count)
+	require.NoError(t, err)
+	assert.Equal(t, 0, count)
+
+	_, err = pool.Exec(t.Context(), "DROP TABLE "+tableName)
+	require.NoError(t, err)
 }

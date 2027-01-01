@@ -28,12 +28,29 @@ type MigrationOptions struct {
 
 	// UpdateVersionQuery is a function that returns the query to update the migration version, and the arg.
 	UpdateVersionQuery func(version string) (string, any)
+
+	// VerifyLock, if set, is executed before each migration and before each update of the migration version
+	// It must return an error if the lock that prevents other processes from performing migrations has been lost, in which case no further step is executed
+	VerifyLock func(ctx context.Context) error
 }
 
 type (
 	MigrationFn         = func(ctx context.Context) error
 	MigrationTeardownFn = func() error
 )
+
+func (o MigrationOptions) verifyLock(ctx context.Context) error {
+	if o.VerifyLock == nil {
+		return nil
+	}
+
+	err := o.VerifyLock(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to verify that the migration lock is still held: %w", err)
+	}
+
+	return nil
+}
 
 // Migrate performs database migrations.
 func Migrate(ctx context.Context, db adapter.DatabaseConn, opts MigrationOptions, logger *slog.Logger) (err error) {
@@ -74,10 +91,22 @@ func Migrate(ctx context.Context, db adapter.DatabaseConn, opts MigrationOptions
 
 	// Perform the migrations
 	for i := migrationLevel; i < len(opts.Migrations); i++ {
+		// Another process could be performing migrations already if the lock was lost
+		err = opts.verifyLock(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot perform migration %d: %w", i, err)
+		}
+
 		logger.InfoContext(ctx, "Performing migration", slog.Int("level", i))
 		err = opts.Migrations[i](ctx)
 		if err != nil {
 			return fmt.Errorf("failed to perform migration %d: %w", i, err)
+		}
+
+		// Migrations can take a long time, so check again to avoid overwriting a version set by another process in the meanwhile
+		err = opts.verifyLock(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot update migration level after performing migration %d: %w", i, err)
 		}
 
 		query, arg := opts.UpdateVersionQuery(strconv.Itoa(i + 1))

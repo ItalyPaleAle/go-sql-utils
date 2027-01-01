@@ -31,7 +31,9 @@ func ExecuteInTransaction[T any](ctx context.Context, log *slog.Logger, db adapt
 		if success {
 			return
 		}
-		rollbackCtx, rollbackCancel := context.WithTimeout(ctx, timeout)
+
+		// Use a context without cancel because the parent context may have been canceled already
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer rollbackCancel()
 		rollbackErr := tx.Rollback(rollbackCtx)
 		if rollbackErr != nil {

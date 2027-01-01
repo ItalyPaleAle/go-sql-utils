@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -269,6 +270,76 @@ func TestPgxTracerRecordsQueryError(t *testing.T) {
 	span := spansByName(t, sr)["postgresql.query"]
 	require.NotNil(t, span)
 	assert.Equal(t, codes.Error, span.Status().Code)
+}
+
+func TestPgxTracerErrorsDoNotContainParameters(t *testing.T) {
+	// This is the format of the errors returned by Postgres and pgx for a value that isn't valid for the type of the parameter
+	serverErr := &pgconn.PgError{Severity: "ERROR", Code: "22P02", Message: `invalid input syntax for type uuid: "secret-value-123"`}
+	clientErr := fmt.Errorf("failed to encode args[0]: %w", errors.New(`unable to encode "secret-value-123" into binary format for int4 (OID 23)`))
+
+	// Each operation fails with the given error
+	operations := map[string]func(ctx context.Context, tracer *pgxTracer, err error){
+		"query": func(ctx context.Context, tracer *pgxTracer, err error) {
+			ctx = tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT $1", Args: []any{"secret-value-123"}})
+			tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{Err: err})
+		},
+		"batch": func(ctx context.Context, tracer *pgxTracer, err error) {
+			ctx = tracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+			tracer.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{SQL: "SELECT $1", Args: []any{"secret-value-123"}, Err: err})
+			tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{Err: err})
+		},
+		"copy_from": func(ctx context.Context, tracer *pgxTracer, err error) {
+			ctx = tracer.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{})
+			tracer.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{Err: err})
+		},
+	}
+
+	for name, run := range operations {
+		for expected, queryErr := range map[string]error{"*pgconn.PgError (SQLSTATE 22P02)": serverErr, "*fmt.wrapError": clientErr} {
+			t.Run(name+" "+expected, func(t *testing.T) {
+				sr := setupSpanRecorder(t)
+				handler := newCaptureHandler()
+				tracer, ok := NewTracer(&instrument.Options{
+					Log:           slog.New(handler),
+					QueryLog:      true,
+					SlowThreshold: time.Nanosecond,
+				}).(*pgxTracer)
+				require.True(t, ok)
+
+				run(t.Context(), tracer, queryErr)
+
+				span := spansByName(t, sr)["postgresql."+name]
+				require.NotNil(t, span)
+				assert.Contains(t, span.Status().Description, expected)
+				assert.NotContains(t, span.Status().Description, "secret-value-123")
+				for _, event := range span.Events() {
+					assert.NotContains(t, fmt.Sprint(event.Attributes), "secret-value-123")
+				}
+
+				handler.mu.Lock()
+				defer handler.mu.Unlock()
+				require.NotEmpty(t, handler.records)
+				for _, record := range handler.records {
+					for _, value := range attrStrings(record) {
+						assert.NotContains(t, value, "secret-value-123")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPgxTracerKeepsConnectionErrors(t *testing.T) {
+	sr := setupSpanRecorder(t)
+	tracer, ok := NewTracer(nil).(*pgxTracer)
+	require.True(t, ok)
+
+	ctx := tracer.TraceConnectStart(t.Context(), pgx.TraceConnectStartData{})
+	tracer.TraceConnectEnd(ctx, pgx.TraceConnectEndData{Err: errors.New("connection refused")})
+
+	span := spansByName(t, sr)["postgresql.connect"]
+	require.NotNil(t, span)
+	assert.Equal(t, "connection refused", span.Status().Description)
 }
 
 func TestPgxTracerForwardsToChainedTracers(t *testing.T) {

@@ -87,6 +87,7 @@ err := m.Perform(ctx, migrationFns, logger)
 3. Executes only pending migrations in order (if at level 2, starts from migration 3)
 4. Updates the migration level after each successful migration
 5. If a migration fails, the level remains at the last successful migration
+6. On PostgreSQL, if the lock that prevents concurrent migrations is lost (for example, because its connection dropped), the process stops with an error before the next step
 
 ---
 
@@ -109,16 +110,18 @@ gc, err := cleanup.ScheduleGarbageCollector(cleanup.GCOptions{
     // Run cleanup every hour
     CleanupInterval: 1 * time.Hour,
 
-    // Optional: timeout for cleanup queries (default: 5 minutes)
+    // Optional: timeout for each cleanup query (default: 5 minutes)
     CleanupQueryTimeout: 5 * time.Minute,
 
     // Atomic update to track last cleanup time (for distributed coordination)
-    UpdateLastCleanupQuery: func(arg any) (string, []any) {
+    // The argument is the minimum time that must have passed since the last cleanup, in milliseconds
+    UpdateLastCleanupQuery: func(minElapsed any) (string, []any) {
+        now := time.Now().UnixMilli()
         return `UPDATE metadata
                 SET value = ?
                 WHERE key = 'last_cleanup'
-                AND CAST(value AS INTEGER) < ?`,
-            []any{time.Now().UnixMilli(), arg}
+                AND ? - CAST(value AS INTEGER) > ?`,
+            []any{now, now, minElapsed}
     },
 
     // Define cleanup queries for each table
@@ -137,6 +140,12 @@ if err != nil {
     return err
 }
 defer gc.Close()
+```
+
+Note: with the query above, the `last_cleanup` row must exist before the first cleanup, or the cleanup never runs. For example, create it in a migration:
+
+```sql
+INSERT INTO metadata (key, value) VALUES ('last_cleanup', '0') ON CONFLICT (key) DO NOTHING
 ```
 
 ### Cleanup Workflow
@@ -253,7 +262,7 @@ The instrument packages provide [OpenTelemetry](https://opentelemetry.io) tracin
 
 Spans are always emitted and are no-ops until the application configures an OpenTelemetry provider. Exact SQL text is attached to spans, while SQL text in logs is normalized to one line with consecutive whitespace condensed. Debug logs include SQL text when `QueryLog` is enabled and the configured logger accepts Debug records. Every SQL log also includes the source file and line of the query call as `code.file.path` and `code.line.number`.
 
-Query parameters are excluded by default because they may contain sensitive values. Set `IncludeParameters` to include them as `db.query.parameter.<name-or-position>` attributes in traces and in SQL logs that already include query text. Slow-query Warn logs omit both SQL text and parameters unless Debug query logging is active.
+Query parameters are excluded by default because they may contain sensitive values. Error messages can quote those values, so errors from queries, batches, and `COPY` are recorded with their type and code only, for example `*pgconn.PgError (SQLSTATE 23505)`. The error returned to the application is not changed. Set `IncludeParameters` to include them as `db.query.parameter.<name-or-position>` attributes in traces and in SQL logs that already include query text, and to record the full text of errors. Slow-query Warn logs omit both SQL text and parameters unless Debug query logging is active.
 
 ### SQLite (`instrument/sqlite`)
 
